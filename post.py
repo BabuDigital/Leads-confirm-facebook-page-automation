@@ -18,18 +18,24 @@ if not post:
     print(f"No post scheduled for {today}. Nothing to do.")
     sys.exit(0)
 
-def find_image(day):
-    pat = re.compile(rf"day0*{day}(?!\d)", re.I)
-    if os.path.isdir("images"):
-        names = [n for n in sorted(os.listdir("images")) if pat.search(n) and n.lower().endswith((".jpg", ".jpeg", ".png"))]
-        names.sort(key=lambda n: 0 if n.lower().endswith((".jpg", ".jpeg")) else 1)  # prefer JPG
-        if names:
-            return f"images/{names[0]}"
+def find_image(day, date):
+    """Prefer an image named after the post date (e.g. images/2026-12-08.jpg). Old names like day09.jpg still work."""
+    if not os.path.isdir("images"):
+        return None
+    names = sorted(os.listdir("images"))
+    pats = [re.compile(rf"^{re.escape(date)}\.(jpg|jpeg|png)$", re.I)]
+    if day is not None:
+        pats.append(re.compile(rf"day0*{day}(?!\d)", re.I))
+    for pat in pats:
+        hits = [n for n in names if pat.search(n) and n.lower().endswith((".jpg", ".jpeg", ".png"))]
+        hits.sort(key=lambda n: 0 if n.lower().endswith((".jpg", ".jpeg")) else 1)  # prefer JPG
+        if hits:
+            return f"images/{hits[0]}"
     return None
 
-img_path = find_image(post["day"]) or (post["image"] if DRY else None)
+img_path = find_image(post.get("day"), today) or (post["image"] if DRY else None)
 if not img_path:
-    sys.exit(f"ERROR: no image for day {post['day']} in the images folder (file name must contain 'day{post['day']:02d}'). Nothing was posted.")
+    sys.exit(f"ERROR: no image named {today}.jpg found in the images folder. Nothing was posted.")
 
 repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
 branch = os.environ.get("IMAGE_BRANCH") or os.environ.get("GITHUB_REF_NAME") or "main"
@@ -37,7 +43,7 @@ image_url = f"https://raw.githubusercontent.com/{repo}/{branch}/" + urllib.parse
 caption = post["caption"]
 
 if DRY:
-    print(json.dumps({"date": today, "day": post["day"], "caption": caption, "image_url": image_url}, ensure_ascii=False, indent=2))
+    print(json.dumps({"date": today, "day": post.get("day"), "caption": caption, "image_url": image_url}, ensure_ascii=False, indent=2))
     sys.exit(0)
 
 class ApiError(Exception):
@@ -93,11 +99,11 @@ if token:
     if errors:
         sys.exit("\n".join(errors))
 elif hook:
-    payload = {"date": today, "day": post["day"], "caption": caption, "image_url": image_url}
+    payload = {"date": today, "day": post.get("day"), "caption": caption, "image_url": image_url}
     req = urllib.request.Request(hook, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            print("Sent day", post["day"], "->", r.status)
+            print("Sent day", post.get("day"), "->", r.status)
     except urllib.error.HTTPError as e:
         sys.exit(f"Webhook error {e.code}: {e.read().decode()[:200]}")
 else:
