@@ -3,7 +3,7 @@
 Mode 1 (free): META_PAGE_TOKEN set  -> posts directly through Meta's Graph API.
 Mode 2: ZAPIER_WEBHOOK_URL set      -> sends caption + image_url to a Zapier webhook.
 Images: any .jpg/.jpeg/.png inside images/ whose name contains dayNN (e.g. day09). JPG is best for Instagram."""
-import json, os, re, sys, time, urllib.parse, urllib.request, urllib.error
+import json, os, re, sys, time, uuid, urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timezone, timedelta
 
 API = "https://graph.facebook.com/v26.0"
@@ -47,7 +47,19 @@ if DRY:
     sys.exit(0)
 
 class ApiError(Exception):
-    pass
+    def __init__(self, msg, transient=False):
+        super().__init__(msg)
+        self.transient = transient
+
+def _raise(e):
+    body = e.read().decode("utf-8", "replace")
+    transient = False
+    try:
+        err = json.loads(body).get("error", {})
+        transient = bool(err.get("is_transient")) or err.get("code") in (1, 2, 4, 17, 32, 341)
+    except Exception:
+        pass
+    raise ApiError(f"{e.code}: {body[:400]}", transient)
 
 def graph(path, params, method="POST"):
     url = f"{API}/{path}"
@@ -60,7 +72,43 @@ def graph(path, params, method="POST"):
         with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method), timeout=90) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        raise ApiError(f"{e.code}: {e.read().decode()[:400]}")
+        _raise(e)
+
+def graph_upload(path, fields, filepath):
+    """Upload the image file itself (multipart), so Facebook does not have to fetch it from GitHub."""
+    boundary = "----leads" + uuid.uuid4().hex
+    body = bytearray()
+    for k, v in fields.items():
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+    mime = "image/png" if filepath.lower().endswith(".png") else "image/jpeg"
+    with open(filepath, "rb") as fh:
+        data = fh.read()
+    body += f'--{boundary}\r\nContent-Disposition: form-data; name="source"; filename="{os.path.basename(filepath)}"\r\nContent-Type: {mime}\r\n\r\n'.encode("utf-8") + data + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(f"{API}/{path}", data=bytes(body), headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        _raise(e)
+
+def retry(fn, tries=3, wait=20):
+    for i in range(tries):
+        try:
+            return fn()
+        except ApiError as e:
+            if e.transient and i < tries - 1:
+                print(f"Temporary Meta error, retrying in {wait*(i+1)}s: {str(e)[:140]}")
+                time.sleep(wait * (i + 1))
+            else:
+                raise
+
+# Log whether GitHub serves the image link right now (helps diagnose later; does not block posting)
+try:
+    with urllib.request.urlopen(image_url, timeout=30) as r:
+        print("Image link check:", getattr(r, "status", "?"), r.headers.get("Content-Type"), len(r.read()), "bytes")
+except Exception as e:
+    print("Image link check failed:", str(e)[:120])
 
 token = os.environ.get("META_PAGE_TOKEN") or None
 hook = os.environ.get("ZAPIER_WEBHOOK_URL") or None
@@ -78,13 +126,19 @@ if token:
             page_token = pt
     except ApiError:
         pass
+    def fb_post():
+        try:
+            return retry(lambda: graph_upload(f"{fb_id}/photos", {"caption": caption, "access_token": page_token}, img_path))
+        except ApiError as e1:
+            print("Direct image upload failed, trying the image link instead:", str(e1)[:140])
+            return retry(lambda: graph(f"{fb_id}/photos", {"url": image_url, "caption": caption, "access_token": page_token}))
     try:
-        r = graph(f"{fb_id}/photos", {"url": image_url, "caption": caption, "access_token": page_token})
+        r = fb_post()
         print("Facebook posted:", r.get("post_id") or r.get("id"))
     except ApiError as e:
         errors.append(f"Facebook failed - {e}")
     try:
-        cid = graph(f"{ig_id}/media", {"image_url": image_url, "caption": caption, "access_token": token})["id"]
+        cid = retry(lambda: graph(f"{ig_id}/media", {"image_url": image_url, "caption": caption, "access_token": token}))["id"]
         for _ in range(12):
             st = graph(cid, {"fields": "status_code", "access_token": token}, "GET").get("status_code")
             if st == "FINISHED":
@@ -92,7 +146,7 @@ if token:
             if st in ("ERROR", "EXPIRED"):
                 raise ApiError(f"Instagram media status {st}")
             time.sleep(5)
-        r = graph(f"{ig_id}/media_publish", {"creation_id": cid, "access_token": token})
+        r = retry(lambda: graph(f"{ig_id}/media_publish", {"creation_id": cid, "access_token": token}))
         print("Instagram posted:", r.get("id"))
     except ApiError as e:
         errors.append(f"Instagram failed - {e}")
